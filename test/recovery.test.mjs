@@ -6,13 +6,19 @@ import { once } from "node:events";
 import { DEFAULT_MAX_HEADER_BYTES, applyHeaderBudget, restoreHeaderBudget } from "../lib/header-budget.js";
 import { attachCookiePurge, authCookieName, normalizeConfig } from "../lib/purge.js";
 
-const VALUE = `v1.${"B".repeat(60)}`;
+/** Encode a claim-only cookie value the way the Host does: v1.<base64url(JSON)>.<sig>. */
+function cookieValue(issuedAt) {
+  const body = Buffer.from(JSON.stringify({ version: 1, issuedAt, expiresAt: issuedAt + 2592000000 })).toString("base64url");
+  return `v1.${body}.${"c".repeat(43)}`;
+}
+
+const MINTED_VALUE = cookieValue(1_800_000_000_000);
 const SETTINGS = normalizeConfig({});
 
 /** A Host that behaves like DSH: mints one authority-bound cookie per launch. */
 async function startHost() {
   const server = createServer((request, response) => {
-    const minted = `dsh-auth-${authCookieName(request.headers.host)}=${VALUE}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`;
+    const minted = `${authCookieName(request.headers.host)}=${MINTED_VALUE}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`;
     attachCookiePurge(request, response, { ...SETTINGS, secure: false });
     response.writeHead(303, { "cache-control": "no-store", location: "./", "set-cookie": minted });
     response.end();
@@ -22,17 +28,20 @@ async function startHost() {
   return { server, port: server.address().port };
 }
 
-/** A jar full of cookies minted for ports this launch will never use again. */
+/** A jar full of cookies minted for ports this launch will never use again (oldest first). */
 function poisonedJar(count) {
   const jar = new Map();
   for (let index = 0; index < count; index += 1) {
-    jar.set(`dsh-auth-${authCookieName(`127.0.0.1:${30000 + index}`)}`, VALUE);
+    jar.set(
+      `${authCookieName(`127.0.0.1:${30000 + index}`)}`,
+      cookieValue(1_700_000_000_000 + index * 1000),
+    );
   }
   return jar;
 }
 
 function cookieHeader(jar) {
-  return [...jar.keys()].map((name) => `${name}=${VALUE}`).join("; ");
+  return [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
 }
 
 /** One launch, as the browser sees it: the whole jar for 127.0.0.1, whatever the port. */
@@ -72,10 +81,12 @@ function settle(jar, authority, result) {
   for (const raw of result.setCookies) {
     if (raw.includes("Max-Age=0")) jar.delete(raw.slice(0, raw.indexOf("=")));
   }
-  jar.set(`dsh-auth-${authCookieName(authority)}`, VALUE);
+  const mintedName = `${authCookieName(authority)}`;
+  const mintedRaw = result.setCookies.find((raw) => raw.startsWith(`${mintedName}=`));
+  if (mintedRaw !== undefined) jar.set(mintedName, mintedRaw.slice(mintedName.length + 1, mintedRaw.indexOf(";")));
 }
 
-test("a jar already over the 16 KiB limit gets 431, then is rescued back to one cookie", async (t) => {
+test("a jar already over the 16 KiB limit gets 431, then is rescued and trimmed to the retained set", async (t) => {
   const { server, port } = await startHost();
   t.after(() => server.close());
 
@@ -95,16 +106,16 @@ test("a jar already over the 16 KiB limit gets 431, then is rescued back to one 
   const rescued = await launch(port, authority, jar);
   assert.equal(rescued.status, 303);
   const deletions = rescued.setCookies.filter((raw) => raw.includes("Max-Age=0"));
-  assert.equal(deletions.length, 150, "every foreign cookie is expired in the very first response");
+  assert.equal(deletions.length, 134, "every superseded cookie is expired in the very first response (150 - 16 retained)");
   assert.ok(
-    rescued.setCookies.some((raw) => raw.startsWith(`dsh-auth-${authCookieName(authority)}=`)),
+    rescued.setCookies.some((raw) => raw.startsWith(`${authCookieName(authority)}=`)),
     "the current launch's cookie is kept",
   );
 
-  // 3. The next launch's jar is small again, and the sweeper stays quiet.
+  // 3. The jar is back to the retained 16 other authorities plus this launch.
   settle(jar, authority, rescued);
-  assert.equal(jar.size, 1);
-  const nextJar = new Map([[`dsh-auth-${authCookieName(authority)}`, VALUE]]);
+  assert.equal(jar.size, 17);
+  const nextJar = new Map([[`${authCookieName(authority)}`, MINTED_VALUE]]);
   const healthy = await launch(port, authority, nextJar);
   assert.equal(healthy.status, 303);
   assert.equal(healthy.setCookies.filter((raw) => raw.includes("Max-Age=0")).length, 0);

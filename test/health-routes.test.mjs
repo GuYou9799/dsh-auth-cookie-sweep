@@ -25,6 +25,7 @@ const get = (port, path, headers = {}, method = "GET") =>
  */
 function harness() {
   const routes = new Map();
+  const registered = [];
   const disposers = [];
   const server = createServer((request, response) => {
     const { pathname } = new URL(request.url, "http://placeholder");
@@ -42,6 +43,7 @@ function harness() {
       server,
       protocol: "http:",
       register(route) {
+        registered.push(route);
         routes.set(route.path, route.handler);
         return () => routes.delete(route.path);
       },
@@ -64,13 +66,16 @@ function harness() {
     logger: { info() {}, warn() {} },
   };
 
-  return { ctx, routes, disposers, server };
+  return { ctx, routes, registered, disposers, server };
 }
 
 test("the health routes are authenticated, readable, and repairable", async (t) => {
-  const { ctx, routes, disposers, server } = harness();
-  apply(ctx, { minStaleCookies: 3, maxCookieHeaderBytes: 4096, maxDeletions: 256, stateFile: "" });
+  const { ctx, routes, registered, disposers, server } = harness();
+  apply(ctx, { minStaleCookies: 3, maxCookieHeaderBytes: 4096, maxDeletions: 256, retainOtherCookies: 0, stateFile: "" });
   assert.deepEqual([...routes.keys()].sort(), [HEALTH_JSON_PATH, HEALTH_PATH, REPAIR_PATH].sort());
+  // DSH 0.3.x admits a route only through its own webserver/authorize policy;
+  // the routes must declare that they need an authenticated session.
+  assert.deepEqual(registered.map((route) => route.auth), ["required", "required", "required"]);
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;

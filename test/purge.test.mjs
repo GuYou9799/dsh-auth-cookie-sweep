@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import {
+  RETAINED_OTHER_COOKIES,
   attachCookiePurge,
   authorityFrom,
   authCookieName,
+  claimedIssuedAt,
   deletionCookie,
   normalizeConfig,
   shouldExpire,
@@ -16,6 +18,12 @@ import { apply, inject, name as pluginName } from "../lib/index.js";
 /** Build the cookie the Host mints for one authority (shape matches the real one). */
 function mintedCookie(authority) {
   return `${authCookieName(authority)}=v1.${"A".repeat(60)}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`;
+}
+
+/** Encode a claim-only cookie value the way the Host does: v1.<base64url(JSON)>.<sig>. */
+function cookieValue(issuedAt) {
+  const body = Buffer.from(JSON.stringify({ version: 1, issuedAt, expiresAt: issuedAt + 2592000000 })).toString("base64url");
+  return `v1.${body}.${"c".repeat(43)}`;
 }
 
 /** A request-like object with just the headers the sweeper reads. */
@@ -77,10 +85,65 @@ test("staleAuthCookies keeps the current cookie and dedupes the rest", () => {
     "untouched",
   ].join("; ");
 
-  assert.deepEqual(staleAuthCookies(header, currentAuthority), [older, older2]);
+  assert.deepEqual(staleAuthCookies(header, currentAuthority, 0), [older, older2]);
   assert.equal(staleAuthCookies(undefined, currentAuthority).length, 0);
   assert.equal(staleAuthCookies(header, undefined).length, 0);
   assert.equal(staleAuthCookies(`${current}=v1.b`, currentAuthority).length, 0);
+});
+
+test("staleAuthCookies mirrors 0.3.0-rc.4: keeps the newest 16 foreign cookies and expires older ones", () => {
+  assert.equal(RETAINED_OTHER_COOKIES, 16);
+  const currentAuthority = "127.0.0.1:54326";
+  const current = authCookieName(currentAuthority);
+  // 20 foreign authorities, issued oldest (i=0) to newest (i=19).
+  const foreign = Array.from({ length: 20 }, (_, index) => ({
+    name: authCookieName(`127.0.0.1:${40000 + index}`),
+    value: cookieValue(1_700_000_000_000 + index * 1000),
+    index,
+  }));
+  // Request order is not age order: reverse it, and duplicate one entry.
+  const ordered = [...foreign].reverse();
+  const header = [
+    `${current}=${cookieValue(1_800_000_000_000)}`,
+    ...ordered.map(({ name, value }) => `${name}=${value}`),
+    `${foreign[5].name}=${foreign[5].value}`,
+    "dsh_account=someone",
+    "untouched",
+  ].join("; ");
+
+  const stale = staleAuthCookies(header, currentAuthority);
+  assert.equal(stale.length, 4, "only the 4 oldest of the 20 foreign cookies are superseded");
+  assert.deepEqual(
+    stale,
+    [foreign[3], foreign[2], foreign[1], foreign[0]].map(({ name }) => name),
+    "newest of the superseded first, decided by claimed issuedAt rather than request order",
+  );
+  assert.ok(!stale.includes(current));
+  assert.equal(staleAuthCookies(header, currentAuthority, 19).length, 1);
+  assert.equal(staleAuthCookies(header, currentAuthority, 0).length, 20, "retain 0 expires every foreign cookie");
+});
+
+test("staleAuthCookies only counts generated names and orders unreadable values as time zero", () => {
+  const currentAuthority = "127.0.0.1:54326";
+  const names = Array.from({ length: 18 }, (_, index) => authCookieName(`127.0.0.1:${45000 + index}`));
+  const header = [
+    "dsh-auth-short=v1.x",
+    "dsh-auth-not-generated=v1.y",
+    ...names.map((name) => `${name}=v1.${"not-base64-json"}`),
+  ].join("; ");
+  // Equal (zero) times keep request order, exactly like the stable sort upstream.
+  assert.deepEqual(staleAuthCookies(header, currentAuthority), [names[16], names[17]]);
+});
+
+test("claimedIssuedAt reads the payload without verifying it", () => {
+  const value = cookieValue(1_700_000_123_000);
+  assert.equal(claimedIssuedAt(value), 1_700_000_123_000);
+  assert.equal(claimedIssuedAt(`v1.${Buffer.from(JSON.stringify({ issuedAt: "1" })).toString("base64url")}.sig`), 0);
+  assert.equal(claimedIssuedAt(`v1.${Buffer.from(JSON.stringify({ issuedAt: 1.5 })).toString("base64url")}.sig`), 0);
+  assert.equal(claimedIssuedAt(`v1.${Buffer.from(JSON.stringify([1])).toString("base64url")}.sig`), 0);
+  assert.equal(claimedIssuedAt("v1.!!!!.sig"), 0);
+  assert.equal(claimedIssuedAt("not-a-cookie-value"), 0);
+  assert.equal(claimedIssuedAt(undefined), 0);
 });
 
 test("shouldExpire tolerates a little drift but cleans a big jar", () => {
@@ -97,6 +160,7 @@ test("normalizeConfig clamps nonsense and keeps sane values", () => {
     maxCookieHeaderBytes: 4096,
     maxDeletions: 256,
     maxHeaderBytes: 131072,
+    retainOtherCookies: 16,
     secure: undefined,
   });
   assert.deepEqual(normalizeConfig({ minStaleCookies: 0, maxCookieHeaderBytes: 1, maxDeletions: 9999, secure: true }), {
@@ -104,10 +168,14 @@ test("normalizeConfig clamps nonsense and keeps sane values", () => {
     maxCookieHeaderBytes: 512,
     maxDeletions: 512,
     maxHeaderBytes: 131072,
+    retainOtherCookies: 16,
     secure: true,
   });
   assert.equal(normalizeConfig("nonsense").minStaleCookies, 3);
   assert.equal(normalizeConfig({ minStaleCookies: 12 }).minStaleCookies, 12);
+  assert.equal(normalizeConfig({ retainOtherCookies: -3 }).retainOtherCookies, 0);
+  assert.equal(normalizeConfig({ retainOtherCookies: 9999 }).retainOtherCookies, 256);
+  assert.equal(normalizeConfig({ retainOtherCookies: 1.5 }).retainOtherCookies, 16);
 });
 
 test("deletionCookie mirrors the Host's cookie attributes", () => {
@@ -125,7 +193,7 @@ test("attachCookiePurge adds expiries beside the cookie the Host mints", () => {
     cookie: `${older}=v1.a; ${current}=v1.b`,
   });
   const response = responseStub();
-  const expired = attachCookiePurge(request, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
+  const expired = attachCookiePurge(request, response, { retainOtherCookies: 0, minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
 
   assert.equal(expired, 1);
   response.writeHead(303, { location: "./", "set-cookie": mintedCookie(authority) });
@@ -142,7 +210,7 @@ test("attachCookiePurge keeps the (status, message, headers) form working", () =
   const staleName = authCookieName("127.0.0.1:41000");
   const request = requestWith({ host: authority, cookie: `${staleName}=v1.a` });
   const response = responseStub();
-  assert.equal(attachCookiePurge(request, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 }), 1);
+  assert.equal(attachCookiePurge(request, response, { retainOtherCookies: 0, minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 }), 1);
 
   response.writeHead(200, "OK", { "content-type": "text/plain" });
   assert.equal(response.seen.statusMessage, "OK");
@@ -156,7 +224,7 @@ test("attachCookiePurge merges a cookie set earlier with setHeader", () => {
   const staleName = authCookieName("127.0.0.1:41000");
   const request = requestWith({ host: authority, cookie: `${staleName}=v1.a` });
   const response = responseStub({ pending: minted });
-  attachCookiePurge(request, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
+  attachCookiePurge(request, response, { retainOtherCookies: 0, minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
 
   response.writeHead(200, { "content-type": "text/html" });
   assert.deepEqual(response.seen.headers["set-cookie"], [minted, deletionCookie(staleName, false)]);
@@ -167,7 +235,7 @@ test("attachCookiePurge never emits one expiry twice", () => {
   const staleName = authCookieName("127.0.0.1:41000");
   const request = requestWith({ host: authority, cookie: `${staleName}=v1.a` });
   const response = responseStub();
-  attachCookiePurge(request, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
+  attachCookiePurge(request, response, { retainOtherCookies: 0, minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 });
 
   // Another layer already staged the same expiry (the repair endpoint).
   response.writeHead(303, { "set-cookie": [deletionCookie(staleName, false)], location: "./" });
@@ -186,12 +254,39 @@ test("attachCookiePurge leaves responses alone below the threshold", () => {
   assert.deepEqual(response.seen.headers, headers);
 });
 
+test("attachCookiePurge leaves the newest 16 other authorities alone by default", () => {
+  const authority = "127.0.0.1:54326";
+  const foreign = Array.from({ length: 17 }, (_, index) => ({
+    name: authCookieName(`127.0.0.1:${41000 + index}`),
+    value: cookieValue(1_700_000_000_000 + index * 1000),
+  }));
+  const header = foreign.map(({ name, value }) => `${name}=${value}`).join("; ");
+
+  const sixteen = requestWith({ host: authority, cookie: foreign.slice(0, 16).map(({ name, value }) => `${name}=${value}`).join("; ") });
+  const quiet = responseStub();
+  assert.equal(
+    attachCookiePurge(sixteen, quiet, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 }),
+    0,
+    "16 foreign cookies are concurrent live sessions, not stale ones",
+  );
+
+  const seventeen = requestWith({ host: authority, cookie: header });
+  const response = responseStub();
+  assert.equal(
+    attachCookiePurge(seventeen, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 64 }),
+    1,
+    "only the oldest beyond the retained set is superseded",
+  );
+  response.writeHead(200, {});
+  assert.deepEqual(response.seen.headers["set-cookie"], [deletionCookie(foreign[0].name, false)]);
+});
+
 test("attachCookiePurge honors maxDeletions", () => {
   const authority = "127.0.0.1:54326";
   const names = Array.from({ length: 5 }, (_, index) => authCookieName(`127.0.0.1:${41000 + index}`));
   const request = requestWith({ host: authority, cookie: names.map((name) => `${name}=v1.a`).join("; ") });
   const response = responseStub();
-  assert.equal(attachCookiePurge(request, response, { minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 2 }), 2);
+  assert.equal(attachCookiePurge(request, response, { retainOtherCookies: 0, minStaleCookies: 1, maxCookieHeaderBytes: 4096, maxDeletions: 2 }), 2);
 
   response.writeHead(200, {});
   assert.deepEqual(response.seen.headers["set-cookie"], names.slice(0, 2).map((name) => deletionCookie(name, false)));
@@ -220,7 +315,7 @@ test("plugin metadata and listener wiring", () => {
     },
   };
 
-  apply(ctx, { minStaleCookies: 1, stateFile: "" });
+  apply(ctx, { minStaleCookies: 1, retainOtherCookies: 0, stateFile: "" });
   const listener = listeners.get("request");
   assert.equal(typeof listener, "function");
 
